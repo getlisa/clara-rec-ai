@@ -7,7 +7,6 @@ struct QuoteDetailView: View {
     @State private var store: QuoteStore?
     @State private var tab: Tab = .chat
     @State private var loadError: String?
-    @AppStorage(AppSettings.handsFreeCaptureKey) private var handsFree = true
 
     private enum Tab: Hashable { case chat, estimate }
 
@@ -40,6 +39,13 @@ struct QuoteDetailView: View {
                 .navigationTitle(store.quote.title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    #if MOCK_GLASSES
+                    // Up here, not floating over the screen: the bottom is where Send and
+                    // "Mark as completed" live.
+                    ToolbarItem(placement: .topBarTrailing) {
+                        MockCaptureButton()
+                    }
+                    #endif
                     ToolbarItem(placement: .topBarTrailing) {
                         DeliveryMenu(store: store)
                     }
@@ -55,12 +61,23 @@ struct QuoteDetailView: View {
             }
         }
         .task { await load() }
-        // Hands-free belongs to the whole quote, not to one tab. A technician building an estimate
-        // is usually in the Chat tab — which is exactly when a photo taken on the glasses arrives,
-        // and exactly when it must still be caught.
-        .task(id: handsFree) {
-            guard let store, handsFree, !store.quote.isFrozen else { return }
+        // Glasses capture belongs to the whole quote, not to one tab. A technician building an
+        // estimate is usually in the Chat tab — which is exactly when a photo taken on the glasses
+        // arrives, and exactly when it must still be caught. Re-started here when the screen comes
+        // back; `load()` starts it the first time, once the store exists.
+        .task {
+            guard let store, !store.quote.isFrozen else { return }
             store.setAutoImport(true, announceProblems: false)
+        }
+        // Completing freezes the photos; moving back to Draft opens them again.
+        .onChange(of: store?.quote.isFrozen) { was, frozen in
+            // `was` is nil when the store has just loaded — `load()` already started it then.
+            guard let store, was != nil, let frozen else { return }
+            if frozen {
+                store.stopAutoImport()
+            } else {
+                store.setAutoImport(true, announceProblems: false)
+            }
         }
         .onDisappear { store?.stopAutoImport() }
     }
@@ -73,7 +90,7 @@ struct QuoteDetailView: View {
             self.store = store
             // Started here rather than in a .task on the view: the store does not exist when the
             // screen first appears, so a guard there would simply never fire.
-            if handsFree, !store.quote.isFrozen {
+            if !store.quote.isFrozen {
                 store.setAutoImport(true, announceProblems: false)
             }
             await store.loadSupporting()

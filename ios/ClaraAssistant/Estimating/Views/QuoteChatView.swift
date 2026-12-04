@@ -11,7 +11,6 @@ struct QuoteChatView: View {
     let store: QuoteStore
 
     @State private var draft = ""
-    @State private var controller = GlassesController.shared
     @State private var recorder = VoiceRecorder()
     @State private var isTranscribing = false
     @State private var voiceError: String?
@@ -93,25 +92,9 @@ struct QuoteChatView: View {
                 RecordingBar(level: recorder.level, onCancel: recorder.cancel, onStop: finishRecording)
             }
 
+            // No camera button: photos come only from the capture button on the glasses, and
+            // attach to the QUOTE, not the agent (see ProjectPhotosSection).
             HStack(alignment: .bottom, spacing: 10) {
-                // Camera attaches to the QUOTE, not the agent: no captioning, no analysis. The
-                // photos show on the Estimate tab and in the proposal's PROJECT PHOTOS section.
-                Button {
-                    Task {
-                        guard let jpeg = await controller.captureStill() else { return }
-                        await store.attachPhotos([jpeg])
-                    }
-                } label: {
-                    if controller.captureStatus == .idle {
-                        Image(systemName: "eyeglasses").font(.title3)
-                    } else {
-                        ProgressView()
-                    }
-                }
-                .frame(width: 30, height: 34)
-                .disabled(controller.captureStatus != .idle || store.isBusy || recorder.isRecording)
-                .accessibilityLabel("Attach a photo from the glasses")
-
                 TextField("Describe the job or add items…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...5)

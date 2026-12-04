@@ -1,8 +1,8 @@
 import PhotosUI
 import SwiftUI
 
-/// Photos attached to the quote — they never reach the agent, and appear as the PROJECT PHOTOS
-/// section at the end of the proposal PDF and .docx.
+/// Photos attached to the quote. They appear as the PROJECT PHOTOS section at the end of the
+/// proposal PDF and .docx, and the agent is shown each one as it arrives.
 ///
 /// The glasses shutter is the reason this app exists rather than the web one: a technician with
 /// tools in both hands captures the equipment without touching the phone.
@@ -13,7 +13,6 @@ struct ProjectPhotosSection: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var preview: QuoteImage?
     @State private var showGlassesGallery = false
-    @AppStorage(AppSettings.handsFreeCaptureKey) private var handsFree = true
 
     private var frozen: Bool { store.quote.isFrozen }
 
@@ -35,45 +34,33 @@ struct ProjectPhotosSection: View {
             }
 
             if !frozen {
-                Button {
-                    Task {
-                        guard let jpeg = await controller.captureStill() else { return }
-                        await store.attachPhotos([jpeg])
-                    }
-                } label: {
-                    HStack {
-                        Label(shutterTitle, systemImage: "eyeglasses")
-                        Spacer()
-                        if controller.captureStatus != .idle { ProgressView() }
-                    }
-                }
-                .disabled(controller.captureStatus != .idle || store.isBusy)
-
-                // Hands-free: press the button on the glasses and the photo lands here by
-                // itself. The SDK never publishes that button press, but the photo travels
-                // glasses → Meta AI app → photo library, and the library tells us when it lands.
-                Toggle(isOn: Binding(
-                    get: { handsFree },
-                    set: { wanted in
-                        handsFree = wanted
-                        store.setAutoImport(wanted)
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label("Hands-free capture", systemImage: "hand.raised.slash")
-                        Text(statusLine)
-                            .font(.caption)
-                            .foregroundStyle(store.isAutoImportOn ? Color.accentColor : .secondary)
-                    }
+                // There is deliberately no in-app shutter and no on/off switch: new photos come
+                // only from the capture button on the glasses, and land here by themselves —
+                // straight away when the glasses send button presses, otherwise via glasses →
+                // Meta AI app → photo library once Meta transfers it.
+                HStack(spacing: 10) {
+                    Image(systemName: "eyeglasses")
+                        .foregroundStyle(store.isAutoImportOn ? Color.accentColor : .secondary)
+                    Text(statusLine)
+                        .font(.subheadline)
+                        .foregroundStyle(store.isAutoImportOn ? .primary : .secondary)
+                    Spacer()
+                    if controller.captureStatus != .idle { ProgressView() }
                 }
 
-                if let problem = store.autoImportProblem {
+                if case .unavailable(let reason) = controller.buttonCaptureState {
+                    Label(reason, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if let problem = store.autoImportProblem, controller.buttonCaptureState != .listening {
                     Label(problem, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
 
-                // Fallbacks for anything taken before hands-free was switched on.
+                // For photos taken before this estimate was open.
                 Menu {
                     Button("From glasses gallery", systemImage: "photo.stack") {
                         showGlassesGallery = true
@@ -94,7 +81,9 @@ struct ProjectPhotosSection: View {
             }
         } footer: {
             if !frozen {
-                Text("Press the button on your glasses as you work — Meta only transfers photos once the glasses are folded or in their case, and they are added here then. For a photo right now, use \"Take a photo with the glasses\" above.\n\nPhotos appear at the end of the proposal document. They are not sent to the assistant.")
+                Text(controller.buttonCaptureState == .listening
+                     ? "Press the capture button on your glasses as you work — each photo is added here within seconds.\n\nPhotos appear at the end of the proposal document, and the assistant sees each one to help build the estimate."
+                     : "Press the button on your glasses as you work — Meta only transfers photos once the glasses are folded or in their case, and they are added here then.\n\nPhotos appear at the end of the proposal document, and the assistant sees each one to help build the estimate.")
             }
         }
         .onChange(of: pickerItems) { _, items in
@@ -138,19 +127,36 @@ struct ProjectPhotosSection: View {
     }
 
     private var statusLine: String {
+        switch controller.buttonCaptureState {
+        case .listening:
+            switch controller.captureStatus {
+            case .preparing: return "Capture button pressed — waking the camera…"
+            case .capturing: return "Capture button pressed — taking the photo…"
+            case .idle: break
+            }
+            let count = controller.buttonPhotoCount
+            return count == 0
+                ? "Ready — press the capture button on your glasses"
+                : "Ready — \(count) photo\(count == 1 ? "" : "s") from the capture button"
+        case .connecting:
+            return "Connecting to your glasses…"
+        case .waitingForGlasses:
+            // Once the button has worked here the album route is off, so "fold your glasses"
+            // would be a promise nothing keeps.
+            if store.isButtonCaptureProven || !store.isAutoImportOn {
+                return "Waiting for your glasses — put them on to use the capture button"
+            }
+        case .unavailable:
+            if store.isButtonCaptureProven {
+                return "Capture button stopped — reopen this estimate to try again"
+            }
+        case .off:
+            break
+        }
         // Meta's glasses only transfer media once they are folded or in the case, so promising
         // anything sooner sets the technician waiting for a photo that physically cannot arrive.
-        if store.isAutoImportOn { return "On — photos import when you fold your glasses" }
-        if handsFree { return "Waiting for your glasses to sync" }
-        return "Photos from your glasses are added to this estimate automatically"
-    }
-
-    private var shutterTitle: String {
-        switch controller.captureStatus {
-        case .preparing: return "Waking the glasses…"
-        case .capturing: return "Capturing…"
-        case .idle: return "Take a photo with the glasses"
-        }
+        if store.isAutoImportOn { return "Photos import when you fold your glasses" }
+        return "Waiting for your glasses to sync"
     }
 
     private func thumbnail(_ image: QuoteImage) -> some View {

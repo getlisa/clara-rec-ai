@@ -14,3 +14,6 @@ xcuserdata/
 # Swift Package Manager
 .swiftpm/
 Packages/
+
+# Device logs written by stream-logs.sh — may contain estimate details.
+logs/

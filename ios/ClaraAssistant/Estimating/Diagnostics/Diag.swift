@@ -14,10 +14,18 @@ enum Diag {
 
     static func log(_ category: String, _ message: @autoclosure () -> String) {
         #if DEBUG
-        let line = "\(marker) [\(category)] \(message())\n"
+        let line = "\(marker) \(clock.string(from: Date())) [\(category)] \(message())\n"
         FileHandle.standardError.write(Data(line.utf8))
         #endif
     }
+
+    /// Milliseconds, because a press, its capture and its upload happen within a second or two.
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
 
     /// Never logs the token itself — just enough to tell "present and plausible" from "missing".
     static func token(_ value: String?) -> String {
