@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Clara-Assistant</string>
+	<string>$(APP_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -90,9 +90,10 @@
 	</array>
 	<!-- Required even though the app never opens the phone camera itself: the Meta Wearables
 	     SDK links camera APIs, and App Store validation rejects the build without a purpose
-	     string (ITMS-90683). -->
+	     string (ITMS-90683). Only the Clara Mock build uses the phone camera, as the stand-in
+	     for the glasses camera. -->
 	<key>NSCameraUsageDescription</key>
-	<string>Clara-Assistant can use your phone's camera to simulate a glasses camera feed when no glasses are connected.</string>
+	<string>Clara-Assistant takes photos with your Meta glasses' camera, not your phone's. Camera access is only used by the testing build that simulates glasses.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Clara-Assistant records audio alongside video from your glasses. When the glasses are connected, audio is captured from their microphone.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

@@ -22,10 +22,14 @@ schemes:
 packages:
   MetaWearablesDAT:
     url: https://github.com/facebook/meta-wearables-dat-ios
-    exactVersion: 0.9.0
+    # 1.0.1, not 1.1.0: 1.1.0's module interfaces are built with Swift 6.4, which Xcode 26.3
+    # (Swift 6.2) cannot parse. 1.0.1 has the same Inputs and Camera Swift API; move up once
+    # Xcode ships Swift 6.4.
+    exactVersion: 1.0.1
 
-targets:
-  ClaraAssistant:
+# The app, shared by the real build and the mock-glasses build.
+targetTemplates:
+  ClaraApp:
     type: application
     platform: iOS
     sources:
@@ -35,14 +39,14 @@ targets:
         product: MWDATCore
       - package: MetaWearablesDAT
         product: MWDATCamera
-      # MWDATMockDevice is deliberately not linked: it is unused, and it pulls in Speech,
-      # CoreMotion and CoreLocation, each of which then demands its own Info.plist purpose
-      # string or App Store validation rejects the build (ITMS-90683).
+      # Capture-button events. Experimental in the SDK: fine for development and beta builds,
+      # but Meta does not yet allow it in a published app.
+      - package: MetaWearablesDAT
+        product: MWDATInputs
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ai.justclara.ClaraAssistant
         MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "4"
+        CURRENT_PROJECT_VERSION: "5"
         INFOPLIST_FILE: ClaraAssistant/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1"
@@ -51,6 +55,31 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: TS3BFX5G72
         ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  # The real app — the one archived for TestFlight.
+  ClaraAssistant:
+    templates: [ClaraApp]
+    # MWDATMockDevice is deliberately not linked here: it pulls in Speech, CoreMotion and
+    # CoreLocation, each of which then demands its own Info.plist purpose string or App Store
+    # validation rejects the build (ITMS-90683). It lives only in ClaraAssistantMock below.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.justclara.ClaraAssistant
+        APP_DISPLAY_NAME: Clara-Assistant
+
+  # The same app driving simulated glasses (Meta's MockDeviceKit), for testing without hardware.
+  # Never uploaded: its own bundle id, so it installs next to the real app.
+  ClaraAssistantMock:
+    templates: [ClaraApp]
+    dependencies:
+      - package: MetaWearablesDAT
+        product: MWDATMockDevice
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.justclara.ClaraAssistant.mock
+        APP_DISPLAY_NAME: Clara Mock
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MOCK_GLASSES"
 
   ClaraAssistantTests:
     type: bundle.unit-test

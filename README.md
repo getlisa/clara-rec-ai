@@ -48,6 +48,19 @@ Takes a still through the glasses. The two platforms reach it differently:
 - **Android** — a dedicated **Picture analysis** screen: a 3-2-1 countdown, then the photo is described aloud by OpenAI.
 - **iOS** — a shutter button in the live view, capturing a JPEG straight off the running stream.
 
+### 👓 Glasses capture button (iOS, experimental)
+With an estimate open, a short press of the capture button on the glasses takes a photo. The photo is uploaded to the S3 bucket (if configured), attached to that estimate within seconds, and shown to the estimating agent.
+
+The SDK reports only the press, never a photo. So the app opens the glasses camera itself, takes a still off the stream, and closes the camera again. Presses that arrive during a capture are queued, not dropped.
+
+- **The glasses button is the only way to take an estimate photo.** There is no on-screen capture button and no on/off switch; it listens whenever a Draft estimate is open. "Add an earlier photo" still picks photos taken before.
+- **The agent sees every photo attached to the estimate.** The chat shows "Photo attached to the quote", and the agent gets a turn with that photo as its S3 link, which the model fetches. It uses the photo to identify equipment, model and size details, but never invents quantities or prices from a photo alone. The model sees the image on that turn only; afterwards it remembers what it said about it. Photos taken while the agent is busy go together in its next turn.
+
+- Built on the SDK's **Inputs** module, which Meta marks experimental. It works in development and beta builds, but Meta does not yet allow it in a published app.
+- Needs SDK 1.0.1 or later, Meta AI app V292 or later, and glasses software V128 or later.
+- **Taking the glasses off or folding them** ends their button presses. The app notices, shows "Waiting for your glasses", and starts listening again by itself once they are back on and open.
+- **The Meta AI album is the backup.** Until the first capture-button photo reaches an estimate, the estimate also imports photos from the Meta AI album, so glasses that never send presses still get their photos on the estimate (when the glasses are folded and Meta transfers them). After that first photo, the album import switches off for that estimate, so one shot can't land twice.
+
 ### ☁️ Cloud backup (optional)
 Captured photos can additionally be uploaded to an **S3 bucket**, namespaced per author, so several people testing the app never overwrite each other:
 
@@ -189,6 +202,27 @@ They assert the same vectors as the Android suite — AWS's published "PUT Objec
 botocore-generated ones — so the two platforms cannot drift apart. A wrong signature otherwise
 surfaces only as an opaque S3 `403`.
 
+### Testing without glasses (iOS)
+
+**Clara Mock** (`ClaraAssistantMock`) is the same app driving simulated Ray-Ban Meta glasses through Meta's MockDeviceKit. It needs no glasses, no Meta AI app and no registration. It has its own bundle id, so it installs next to the real app, and it is never uploaded. The real app does not link the mock framework.
+
+```bash
+cd ios
+xcodegen generate
+xcodebuild -project ClaraAssistant.xcodeproj -scheme ClaraAssistantMock \
+  -destination 'generic/platform=iOS' -configuration Debug \
+  -allowProvisioningUpdates build
+
+xcrun devicectl device install app --device <device-id> \
+  "$(find ~/Library/Developer/Xcode/DerivedData/ClaraAssistant-*/Build/Products/Debug-iphoneos \
+      -maxdepth 1 -name 'ClaraAssistantMock.app' | head -1)"
+```
+
+- **Run it on an iPhone.** The mock glasses camera is the phone's back camera, so allow camera access when asked. The simulator has no camera to stand in for it.
+- **A purple glasses button** in the top bar of an open estimate, next to the Send/Download menu, stands in for the capture button on the glasses. It is dimmed until the estimate is listening and shows a spinner while it captures. If it turns orange, the mock isn't ready: tap it to see why.
+- **Long-press the purple button** to take the mock glasses off and put them on, or fold and unfold them. Folding also takes them off, as with real glasses.
+- **Each photo is a frame from the phone's back camera**, standing in for the glasses camera. Point the phone at real equipment to see what the agent reads off it.
+
 ### Meta app registration
 
 The app runs in **developer mode**, which needs no Wearables Developer Center account: `Info.plist` sets `MWDAT` → `MetaAppID` to `0`, alongside the app's URL scheme and your Apple `TeamID`. Shipping outside developer mode would require a registered app ID and client token from the Wearables Developer Center.
@@ -233,7 +267,7 @@ Then, in Clara-Assistant:
 - Images and audio are sent to OpenAI only for AI processing, using your own account and API key.
 - Your OpenAI API key is stored locally on the device and is never logged.
 - **Video recordings** stay on the device and are never uploaded.
-- **Photos** stay on the device too, unless you configure an S3 bucket of your own — see [Cloud backup](#️-cloud-backup-optional). The credentials and the bucket are yours; there is no server operated by this project.
+- **Photos** taken through this app are not saved to the phone. They are uploaded only to an S3 bucket you configure — see [Cloud backup](#️-cloud-backup-optional) — and, on iOS, to the estimate they were taken for. The bucket credentials are yours.
 - API communication uses HTTPS.
 
 ## Credits

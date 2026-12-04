@@ -42,12 +42,19 @@ final class QuoteStore {
     private(set) var isAutoImportOn = false
     /// Set when auto-import cannot start, e.g. the Meta AI app has never imported a photo here.
     var autoImportProblem: String?
+    /// A photo from the glasses' capture button has reached this quote, so the Meta AI album
+    /// fallback is no longer needed — and is kept off, so one press can't land here twice.
+    private(set) var isButtonCaptureProven = false
 
     private let watcher = GlassesPhotoWatcher()
     private let api: QuotesAPI
     private let companies: CompaniesAPI
     /// Lines already auto-searched this session, so a no-match doesn't retrigger every render.
     private var autoSearched: Set<String> = []
+    /// Links to photos attached to the quote that the agent has not been shown yet, oldest first.
+    private var photosForAgent: [String] = []
+    /// Shows `photosForAgent` to the agent, one turn at a time. Nil when there is nothing to show.
+    private var agentPhotoTurns: Task<Void, Never>?
 
     init(
         quote: Quote,
@@ -315,12 +322,30 @@ final class QuoteStore {
             )
         )
 
+        // Dropped on failure too: leaving it keeps a question card locked on answers the server
+        // never received, with no way to retry.
+        await runTurn(
+            content: content, answers: answers, answeredMessageId: answeredMessageId,
+            replacing: localId
+        )
+    }
+
+    /// One agent turn. The caller holds `isSending`. Returns the agent's reply, or nil on failure.
+    @discardableResult
+    private func runTurn(
+        content: String,
+        imageUrls: [String] = [],
+        answers: [QuestionAnswer] = [],
+        answeredMessageId: String? = nil,
+        replacing localId: String? = nil
+    ) async -> QuoteMessage? {
         let before = quote
         do {
             let result = try await api.sendMessage(
-                quote.id, content: content, answers: answers, answeredMessageId: answeredMessageId
+                quote.id, content: content, imageUrls: imageUrls,
+                answers: answers, answeredMessageId: answeredMessageId
             )
-            messages.removeAll { $0.id == localId }
+            if let localId { messages.removeAll { $0.id == localId } }
             messages.append(contentsOf: [result.reply])
             quote = result.quote
 
@@ -331,11 +356,11 @@ final class QuoteStore {
             }
             // The server persisted the user turn too; re-read so history matches exactly.
             await refresh()
+            return result.reply
         } catch {
-            // Drop the optimistic turn: leaving it keeps a question card locked on answers the
-            // server never received, with no way to retry.
-            messages.removeAll { $0.id == localId }
+            if let localId { messages.removeAll { $0.id == localId } }
             report(error)
+            return nil
         }
     }
 
@@ -343,18 +368,38 @@ final class QuoteStore {
 
     /// Auto-import photos taken with the button on the glasses.
     ///
-    /// Deliberately explicit and per-quote: silently watching a photo library and uploading to a
-    /// customer record is not something to leave running unannounced, and the technician needs to
-    /// decide which quote a walk-around belongs to.
+    /// Two routes, tried together. The capture button, when the glasses deliver its presses: each
+    /// press takes a photo that lands here within seconds. And the Meta AI album, the fallback for
+    /// glasses that can't: photos arrive only once Meta transfers them, when the glasses are folded.
+    /// The album route stops for good when the first capture-button photo reaches this quote.
+    ///
+    /// Always on while a Draft estimate is open, and only for that estimate: the open estimate is
+    /// how the technician says which job a walk-around belongs to. There is no switch for it —
+    /// the glasses button is the only way to take a photo for an estimate.
     func setAutoImport(_ on: Bool, announceProblems: Bool = true) {
         guard on else {
             // A deliberate switch-off forgets everything: the next switch-on starts clean rather
             // than back-filling whatever arrived while it was off.
             watcher.stop()
+            GlassesController.shared.stopButtonCapture(owner: self)
             isAutoImportOn = false
             return
         }
         guard !quote.isFrozen else { return }
+
+        GlassesController.shared.startButtonCapture(
+            owner: self,
+            onListening: { [weak self] in self?.buttonCaptureStartedListening() },
+            // Strong on purpose: a photo pressed for this quote must still be attached if the
+            // screen closes mid-capture. The controller drops the handler when listening stops.
+            onPhoto: { jpeg in await self.receiveButtonPhoto(jpeg) }
+        )
+
+        guard !isButtonCaptureProven else {
+            isAutoImportOn = true
+            autoImportProblem = nil
+            return
+        }
 
         let started = watcher.start { [weak self] assets in
             guard let self else { return }
@@ -381,7 +426,37 @@ final class QuoteStore {
     /// belongs on this estimate. Leaving the quote releases the store, and the history with it.
     func stopAutoImport() {
         watcher.stop(keepingHistory: true)
+        GlassesController.shared.stopButtonCapture(owner: self)
         isAutoImportOn = false
+    }
+
+    private func buttonCaptureStartedListening() {
+        isAutoImportOn = true
+        autoImportProblem = nil
+        // The album route stays on. The glasses agreeing to send presses doesn't mean presses
+        // will arrive; if they never do, the album is the only way this quote gets its photos.
+        // It stops at the first photo that does arrive (`receiveButtonPhoto`).
+        if !isButtonCaptureProven {
+            Diag.log("watch", "capture button listening — Meta AI album import stays on until its first photo arrives")
+        }
+    }
+
+    /// A capture-button photo, already uploaded to S3 by the controller.
+    private func receiveButtonPhoto(_ jpeg: Data) async {
+        guard !quote.isFrozen else {
+            Diag.log("quote", "button photo not attached: the estimate is completed")
+            return
+        }
+        if !isButtonCaptureProven {
+            isButtonCaptureProven = true
+            // Each press also files the glasses' own photo, which reaches the Meta AI album once
+            // the glasses are folded — so keeping the album route would put every photo here
+            // twice. That transfer comes minutes later, by when this has already stopped it.
+            watcher.stop()
+            Diag.log("watch", "first capture-button photo arrived — Meta AI album import switched off for this quote")
+        }
+        Diag.log("quote", "attaching a capture-button photo")
+        await attachPhotos([jpeg])
     }
 
     private func importFromLibrary(_ assets: [PHAsset]) async {
@@ -398,50 +473,111 @@ final class QuoteStore {
 
     // MARK: - Photos
 
-    /// Attaches photos to the quote — they never reach the agent, and show up in the proposal's
-    /// PROJECT PHOTOS section.
+    /// Attaches photos to the quote, where they show up in the proposal's PROJECT PHOTOS section,
+    /// then shows them to the estimating agent (see `showPhotosToAgent`).
     func attachPhotos(_ jpegs: [Data]) async {
         guard !jpegs.isEmpty, !quote.isFrozen else { return }
         isBusy = true
         defer { isBusy = false }
-        do {
-            // Orientation is baked into the pixels first: the server stores JPEGs byte-for-byte
-            // and the document builders ignore the EXIF tag, so a tagged photo prints sideways.
-            let upright = jpegs.map { JPEGOrientation.normalized($0) }
-            var latest: [QuoteImage] = images
-            for batch in stride(from: 0, to: upright.count, by: MultipartBody.maxFiles).map({
-                Array(upright[$0..<min($0 + MultipartBody.maxFiles, upright.count)])
-            }) {
+        // Orientation is baked into the pixels first: the server stores JPEGs byte-for-byte and
+        // the document builders ignore the EXIF tag, so a tagged photo prints sideways.
+        let upright = jpegs.map { JPEGOrientation.normalized($0) }
+
+        // One timeline line per upload request, matching the line the server writes for it.
+        for start in stride(from: 0, to: upright.count, by: MultipartBody.maxFiles) {
+            let batch = Array(upright[start..<min(start + MultipartBody.maxFiles, upright.count)])
+            let latest: [QuoteImage]
+            do {
                 latest = try await api.uploadImages(quote.id, jpegs: batch)
+            } catch {
+                report(error)
+                return
             }
             images = latest
 
             // The server persists a USER message for the attachment too, but only a refetch would
-            // show it — so the timeline gets a local copy immediately. Without this, attaching a
-            // photo from the chat composer looks like nothing happened at all.
-            let attached = Array(latest.suffix(upright.count))
+            // show it — so the timeline gets a local copy immediately. Without this, a photo from
+            // the glasses looks like nothing happened at all.
+            let attached = Array(latest.suffix(batch.count))
             messages.append(
                 QuoteMessage(
-                    id: "local-photo-\(Date().timeIntervalSince1970)",
+                    id: "local-photo-\(UUID().uuidString)",
                     senderType: .user,
-                    content: upright.count == 1
-                        ? "Photo attached to the quote"
-                        : "\(upright.count) photos attached to the quote",
+                    content: Self.attachedLine(count: batch.count),
                     attachments: attached.map {
                         QuoteMessageAttachment(id: $0.id, url: $0.url, type: $0.mimeType, filename: $0.filename)
                     }
                 )
             )
 
-            Diag.log("quote", "attached \(upright.count) photo(s), \(images.count) total")
-            if let first = latest.first, let parsed = URL(string: first.url) {
+            Diag.log("quote", "attached \(batch.count) photo(s), \(images.count) total")
+            if let first = attached.first, let parsed = URL(string: first.url) {
                 // Host and path only — the query string carries the S3 signature.
                 Diag.log("quote", "image url: \(parsed.scheme ?? "?")://\(parsed.host ?? "?")\(parsed.path)")
-            } else if let first = latest.first {
+            } else if let first = attached.first {
                 Diag.log("quote", "image url is not parseable: \(first.url.prefix(80))")
             }
-        } catch {
-            report(error)
+
+            showPhotosToAgent(attached.map(\.url))
+        }
+    }
+
+    /// The server's own words for an attachment, exactly: `sendMessage` matches on them to tell
+    /// the photo turn apart from a new message, so the photo isn't stored in the history twice.
+    private static func attachedLine(count: Int) -> String {
+        count == 1 ? "Photo attached to the quote" : "\(count) photos attached to the quote"
+    }
+
+    /// The most photos one agent turn takes — `sendMessage` reads only the first four links.
+    private static let maxPhotosPerTurn = 4
+
+    /// Shows photos to the estimating agent, so it can read equipment, model and size details off
+    /// them while it builds the estimate.
+    ///
+    /// Sent as their S3 links rather than their bytes: each photo is already uploaded, and the model
+    /// fetches it from there. The model sees the pixels on that one turn; later turns carry the
+    /// conversation as text, so its reply describing the photo is what it remembers of it.
+    ///
+    /// Queued, never awaited: a turn takes seconds, and the next press of the glasses button must
+    /// not wait for it. Photos that arrive during a turn go together in the next one.
+    private func showPhotosToAgent(_ urls: [String]) {
+        guard !urls.isEmpty else { return }
+        photosForAgent += urls
+        guard agentPhotoTurns == nil else {
+            Diag.log("agent", "\(urls.count) photo(s) queued for the agent's next turn")
+            return
+        }
+        // Holds the store on purpose, like the capture-button handler: a photo attached to this
+        // quote still reaches its agent if the screen closes meanwhile.
+        agentPhotoTurns = Task {
+            while !self.photosForAgent.isEmpty {
+                // One turn at a time: waits out the technician's own message if one is running.
+                while self.isSending { try? await Task.sleep(nanoseconds: 250_000_000) }
+                guard !self.quote.isFrozen else {
+                    Diag.log("agent", "estimate completed — \(self.photosForAgent.count) photo(s) not shown to the agent")
+                    self.photosForAgent.removeAll()
+                    break
+                }
+                let urls = Array(self.photosForAgent.prefix(Self.maxPhotosPerTurn))
+                self.photosForAgent.removeFirst(urls.count)
+                await self.runPhotoTurn(urls)
+            }
+            self.agentPhotoTurns = nil
+        }
+    }
+
+    private func runPhotoTurn(_ urls: [String]) async {
+        isSending = true
+        defer { isSending = false }
+        let started = Date()
+        Diag.log("agent", "showing \(urls.count) photo(s) to the agent")
+        let reply = await runTurn(content: Self.attachedLine(count: urls.count), imageUrls: urls)
+        let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
+        if let reply {
+            let text = reply.content.replacingOccurrences(of: "\n", with: " ")
+            Diag.log("agent", "agent replied to the photo(s) in \(seconds)s: \(text.prefix(240))")
+        } else {
+            Diag.log("agent", "agent turn with the photo(s) failed after \(seconds)s — they stay attached to the quote")
         }
     }
 
